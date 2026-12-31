@@ -131,15 +131,20 @@ sqlite3 /tmp/opencode/news-ticker-test.db \
 
 ## Deployment
 
-Once validated, deploy the single script (not a symlink, since `~/share` is
+The single script is deployed (not as a symlink, since `~/share` is
 Syncthing-synced and other machines do not have the `~/src` checkout):
 
 ```sh
 install -m 755 ~/src/i3-news-ticker/news-ticker ~/share/bin/i3/news-ticker
 ```
 
-Then change the i3 `exec` line to `~/share/bin/i3/news-ticker` and run
-`i3-msg reload`. The source and tests remain in `~/src/i3-news-ticker/`.
+The i3 `exec` line runs `env NEWS_TICKER_MIN_SECONDS=6 ~/share/bin/i3/news-ticker`.
+Since plain `exec` lines are not restarted by `i3-msg reload`, restart the
+daemon manually after redeploying. The source and tests remain in
+`~/src/i3-news-ticker/`.
+
+See [ROADMAP.md](ROADMAP.md) for the planned next release (re-displaying past
+news via a shortcut).
 
 ## Limitations
 
