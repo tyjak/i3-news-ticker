@@ -43,7 +43,7 @@ from gi.repository import Gdk, GLib, GLibUnix, Gtk, Pango  # noqa: E402
 
 BAR_CLASS = "newsbar"
 NEWS_WINDOW_CLASS = "news"
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 
 DEFAULT_DB = Path.home() / ".local" / "share" / "newsboat" / "cache.db"
 
@@ -97,6 +97,7 @@ class Config:
     min_seconds: float = 4.0
     max_seconds: float = 12.0
     collapse_threshold: int = 3
+    history_size: int = 100
     height: int = 24
     poll_interval: float = 1.0
     debug: bool = False
@@ -112,6 +113,7 @@ class Config:
             collapse_threshold=_env_number(
                 "NEWS_TICKER_COLLAPSE_THRESHOLD", cls.collapse_threshold, int, minimum=1
             ),
+            history_size=_env_number("NEWS_TICKER_HISTORY", cls.history_size, int, minimum=1),
             height=_env_number("NEWS_TICKER_HEIGHT", cls.height, int, minimum=8),
             poll_interval=_env_number("NEWS_TICKER_POLL_INTERVAL", cls.poll_interval, float, minimum=0.1),
             debug=bool(debug or os.environ.get("NEWS_TICKER_DEBUG", "") not in ("", "0")),
@@ -136,6 +138,19 @@ class NewsItem:
 class BarEntry:
     title: str
     duration: float
+
+
+@dataclass(frozen=True)
+class QueueItem:
+    """A bar entry to display, plus the history items it represents.
+
+    For a small batch the two are the same single entry. For a collapsed batch
+    the bar entry carries the "(+N)" suffix while the history entries keep
+    every individual article so the shortcut can walk through them.
+    """
+
+    entry: BarEntry
+    history: tuple[BarEntry, ...]
 
 
 def clean_text(raw: str) -> str:
@@ -189,28 +204,44 @@ def reading_seconds(title: str, cfg: Config) -> float:
     return max(cfg.min_seconds, min(cfg.max_seconds, seconds))
 
 
-def plan_display(items: Sequence[NewsItem], cfg: Config) -> list[BarEntry]:
-    """Convert a batch of new items into the entries to show on the bar.
-
-    Batches larger than collapse_threshold are collapsed into the newest title
-    with a "(+N)" suffix so a big startup refresh cannot monopolise the bottom
-    of the screen for minutes.
-    """
-    if not items:
-        return []
-    entries = [
-        (format_display(item.source, clean_title(item.title)), clean_title(item.title))
-        for item in items
-    ]
-    if len(entries) > cfg.collapse_threshold:
-        newest_display, newest_title = entries[-1]
-        return [
+def individual_entries(items: Sequence[NewsItem], cfg: Config) -> list[BarEntry]:
+    """One un-collapsed BarEntry per pulled article, in id order."""
+    result = []
+    for item in items:
+        title = clean_title(item.title)
+        result.append(
             BarEntry(
-                f"{newest_display} (+{len(entries) - 1})",
-                reading_seconds(newest_title, cfg),
+                format_display(item.source, title),
+                reading_seconds(title, cfg),
             )
-        ]
-    return [BarEntry(display, reading_seconds(title, cfg)) for display, title in entries]
+        )
+    return result
+
+
+def plan_queue(items: Sequence[NewsItem], cfg: Config) -> list[QueueItem]:
+    """Convert a batch of new items into queued bar entries and their history.
+
+    Batches larger than collapse_threshold are collapsed on the bar into the
+    newest title with a "(+N)" suffix so a big startup refresh cannot monopolise
+    the bottom of the screen for minutes. The individual entries are kept in
+    the history payload so the --older shortcut can still show them.
+    """
+    entries = individual_entries(items, cfg)
+    if not entries:
+        return []
+    if len(entries) > cfg.collapse_threshold:
+        newest = entries[-1]
+        collapsed = BarEntry(
+            f"{newest.title} (+{len(entries) - 1})",
+            newest.duration,
+        )
+        return [QueueItem(collapsed, tuple(entries))]
+    return [QueueItem(entry, (entry,)) for entry in entries]
+
+
+def plan_display(items: Sequence[NewsItem], cfg: Config) -> list[BarEntry]:
+    """Convert a batch of new items into the entries to show on the bar."""
+    return [item.entry for item in plan_queue(items, cfg)]
 
 
 # ---------------------------------------------------------------------------
@@ -437,7 +468,9 @@ class TickerApp:
         self.reader = reader
         self.i3 = i3
         self.bar = bar
-        self.queue: deque[BarEntry] = deque()
+        self.queue: deque[QueueItem] = deque()
+        self.history: list[BarEntry] = []
+        self.history_pos: int | None = None
         self.cursor: int | None = None
         self.current_expiry: float | None = None
         self._last_fingerprint: tuple[int, int] | None = None
@@ -476,9 +509,9 @@ class TickerApp:
         if not items:
             return
         self.cursor = items[-1].id
-        entries = plan_display(items, self.cfg)
-        logger.info("pulled %d new item(s), queued %d bar entr%s", len(items), len(entries), "y" if len(entries) == 1 else "ies")
-        self.queue.extend(entries)
+        planned = plan_queue(items, self.cfg)
+        logger.info("pulled %d new item(s), queued %d bar entr%s", len(items), len(planned), "y" if len(planned) == 1 else "ies")
+        self.queue.extend(planned)
 
     def _refresh_active(self) -> None:
         active = self.i3.news_app_running()
@@ -492,6 +525,19 @@ class TickerApp:
         if self._active is None:
             return
         if not self._active:
+            if self.history_pos is not None:
+                # An explicit history lookup outlives the live queue: drop
+                # pending live titles but let the history entry run its time.
+                if self.queue:
+                    logger.info("news app not running; dropped %d pending title(s)", len(self.queue))
+                    self.queue.clear()
+                if self.current_expiry is not None and now >= self.current_expiry:
+                    self.current_expiry = None
+                    self.history_pos = None
+                    if self.bar.visible:
+                        self.bar.hide()
+                        logger.info("bar hidden (history entry expired)")
+                return
             if self.queue or self.current_expiry is not None or self.bar.visible:
                 pending = len(self.queue) + (1 if self.current_expiry is not None else 0)
                 self.queue.clear()
@@ -501,16 +547,67 @@ class TickerApp:
             return
         if self.current_expiry is not None and now >= self.current_expiry:
             self.current_expiry = None
+            if self.history_pos is not None:
+                # The re-displayed history entry has run its time; resume live
+                # titles if any are queued, otherwise hide below.
+                self.history_pos = None
         if self.current_expiry is None:
             if self.queue:
-                entry = self.queue.popleft()
+                item = self.queue.popleft()
+                entry = item.entry
                 self.bar.show_entry(entry)
                 self.current_expiry = now + entry.duration
+                self.history.extend(item.history)
+                if len(self.history) > self.cfg.history_size:
+                    del self.history[: len(self.history) - self.cfg.history_size]
+                self.history_pos = None
                 preview = entry.title if len(entry.title) <= 120 else entry.title[:117] + "..."
                 logger.info("showing %r for %.1fs", preview, entry.duration)
             elif self.bar.visible:
+                self.history_pos = None
                 self.bar.hide()
                 logger.info("bar hidden (queue empty)")
+
+    def show_older(self, now: float | None = None) -> bool:
+        """Step the history cursor one entry older and show it immediately.
+
+        The first press after idle (or after a live title) shows the most
+        recent history entry; further presses move one step older. At the
+        oldest entry the current display is left untouched until it expires.
+        """
+        if now is None:
+            now = time.monotonic()
+        if not self.history:
+            logger.info("history: nothing to re-display")
+            return False
+        if self.history_pos is None:
+            pos = len(self.history) - 1
+        elif self.history_pos > 0:
+            pos = self.history_pos - 1
+        else:
+            logger.info("history: already at oldest entry")
+            return False
+        self.history_pos = pos
+        entry = self.history[pos]
+        self.bar.show_entry(entry)
+        self.current_expiry = now + entry.duration
+        preview = entry.title if len(entry.title) <= 120 else entry.title[:117] + "..."
+        logger.info(
+            "history: showing %r (%d older) for %.1fs",
+            preview,
+            len(self.history) - 1 - pos,
+            entry.duration,
+        )
+        return True
+
+    def request_older(self) -> bool:
+        """GLibUnix SIGUSR1 handler: schedule a history step in the main loop."""
+        GLib.idle_add(self._older_idle)
+        return True
+
+    def _older_idle(self) -> bool:
+        self.show_older()
+        return False
 
     def _tick(self) -> bool:
         now = time.monotonic()
@@ -523,6 +620,8 @@ class TickerApp:
 
     def quit(self) -> bool:
         self.queue.clear()
+        self.history.clear()
+        self.history_pos = None
         self.current_expiry = None
         self.bar.hide()
         Gtk.main_quit()
@@ -554,18 +653,78 @@ def setup_logging(debug: bool) -> None:
     )
 
 
+def lock_path() -> Path:
+    return _state_dir() / "news-ticker.lock"
+
+
 def acquire_instance_lock():
     lock_dir = _state_dir()
     lock_dir.mkdir(parents=True, exist_ok=True)
-    lock_file = open(lock_dir / "news-ticker.lock", "w", encoding="utf-8")
+    # Open in append mode so a failed second instance does not truncate the
+    # running daemon's PID file before flock rejects it.
+    lock_file = open(lock_path(), "a+", encoding="utf-8")
     try:
         fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         lock_file.close()
         return None
+    lock_file.seek(0)
+    lock_file.truncate()
     lock_file.write(f"{os.getpid()}\n")
     lock_file.flush()
     return lock_file
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def daemon_pid() -> int | None:
+    """Return the running daemon PID from the lock file, if it is ours."""
+    try:
+        raw = lock_path().read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    try:
+        pid = int(raw.splitlines()[0])
+    except (ValueError, IndexError):
+        return None
+    if pid <= 1 or not _pid_alive(pid):
+        return None
+    try:
+        cmdline = (
+            Path(f"/proc/{pid}/cmdline")
+            .read_bytes()
+            .replace(b"\0", b" ")
+            .decode("utf-8", "replace")
+        )
+    except OSError:
+        return None
+    if "news-ticker" not in cmdline:
+        return None
+    return pid
+
+
+def older_command() -> int:
+    """Send SIGUSR1 to the running daemon so it shows an older headline."""
+    pid = daemon_pid()
+    if pid is None:
+        print("news-ticker: no running daemon", file=sys.stderr)
+        return 1
+    try:
+        os.kill(pid, signal.SIGUSR1)
+    except OSError as exc:
+        print(f"news-ticker: cannot signal daemon {pid}: {exc}", file=sys.stderr)
+        return 1
+    return 0
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -575,12 +734,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--db", type=Path, help="path to newsboat cache.db (default: %(default)s)")
     parser.add_argument("--debug", action="store_true", help="log to stderr and at debug level")
+    parser.add_argument(
+        "--older",
+        action="store_true",
+        help="ask the running daemon to re-display the next older headline",
+    )
     parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.older:
+        return older_command()
     cfg = Config.from_env(db_path=args.db, debug=args.debug)
     setup_logging(cfg.debug)
 
@@ -596,6 +762,7 @@ def main(argv: list[str] | None = None) -> int:
     app = TickerApp(cfg, CacheReader(cfg.db_path), i3, bar)
     GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, app.quit)
     GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, app.quit)
+    GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, app.request_older)
     app.start()
     Gtk.main()
     logger.info("stopped")

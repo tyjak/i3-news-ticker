@@ -1,6 +1,6 @@
 # Roadmap
 
-## Next release — re-display past news via a shortcut
+## 0.2.0 — re-display past news via a shortcut (implemented)
 
 Goal: pressing a shortcut shows the last news that was displayed; each further
 press shows an older one.
@@ -36,17 +36,17 @@ press shows an older one.
 
 ### Implementation checklist
 
-- [ ] Keep the full list of pulled `BarEntry` items alongside the collapsed
+- [x] Keep the full list of pulled `BarEntry` items alongside the collapsed
       bar output in `plan_display` (or add a helper returning both).
-- [ ] Add a bounded history deque to `TickerApp`, appended in `_advance` when
+- [x] Add a bounded history deque to `TickerApp`, appended in `_advance` when
       an entry is displayed; add `history_pos` stepping and reset on live show.
-- [ ] Install the `SIGUSR1` handler and handle presses in the main loop.
-- [ ] Add `--older` CLI mode (and log a clear message when the daemon is not
+- [x] Install the `SIGUSR1` handler and handle presses in the main loop.
+- [x] Add `--older` CLI mode (and log a clear message when the daemon is not
       running).
-- [ ] Add the i3 binding in `~/src/archlinux/.config/i3/config`.
-- [ ] Unit tests: history cap/order, stepping and end-of-history, expanded
+- [x] Add the i3 binding in `~/src/archlinux/.config/i3/config`.
+- [x] Unit tests: history cap/order, stepping and end-of-history, expanded
       collapsed batches, `--older` without daemon, reset on live display.
-- [ ] Live test with the temp DB copy: show several entries, press shortcut
+- [x] Live test with the temp DB copy: show several entries, press shortcut
       repeatedly, verify text/duration in screenshots and log lines such as
       `history: showing older … (1 back)`.
-- [ ] README section, version bump, commit, push, redeploy, restart daemon.
+- [x] README section, version bump, commit, push, redeploy, restart daemon.

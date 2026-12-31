@@ -142,6 +142,27 @@ class TitleAndBatchTests(unittest.TestCase):
         entries = ticker.plan_display(items, cfg)
         self.assertEqual([e.title for e in entries], ["Feed C — Newest (+2)"])
 
+    def test_plan_queue_keeps_individual_history_for_collapsed_batch(self):
+        cfg = ticker.Config(collapse_threshold=2)
+        items = [
+            ticker.NewsItem(1, "First", "Feed A"),
+            ticker.NewsItem(2, "Second", "Feed B"),
+            ticker.NewsItem(3, "Newest", "Feed C"),
+        ]
+        planned = ticker.plan_queue(items, cfg)
+        self.assertEqual(len(planned), 1)
+        self.assertEqual(planned[0].entry.title, "Feed C — Newest (+2)")
+        self.assertEqual(
+            [e.title for e in planned[0].history],
+            ["Feed A — First", "Feed B — Second", "Feed C — Newest"],
+        )
+
+    def test_plan_queue_small_batch_history_matches_bar_entries(self):
+        items = [ticker.NewsItem(1, "One", "Feed A"), ticker.NewsItem(2, "Two")]
+        planned = ticker.plan_queue(items, self.cfg)
+        self.assertEqual([p.entry.title for p in planned], ["Feed A — One", "Two"])
+        self.assertEqual([p.history for p in planned], [(p.entry,) for p in planned])
+
     def test_format_display_without_source(self):
         self.assertEqual(ticker.format_display("", "Title"), "Title")
         self.assertEqual(ticker.format_display("   ", "Title"), "Title")
@@ -179,6 +200,7 @@ class ConfigTests(unittest.TestCase):
         "NEWS_TICKER_MIN_SECONDS",
         "NEWS_TICKER_MAX_SECONDS",
         "NEWS_TICKER_COLLAPSE_THRESHOLD",
+        "NEWS_TICKER_HISTORY",
         "NEWS_TICKER_HEIGHT",
         "NEWS_TICKER_POLL_INTERVAL",
         "NEWS_TICKER_DEBUG",
@@ -194,6 +216,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(cfg.min_seconds, 4.0)
         self.assertEqual(cfg.max_seconds, 12.0)
         self.assertEqual(cfg.collapse_threshold, 3)
+        self.assertEqual(cfg.history_size, 100)
         self.assertEqual(cfg.height, 24)
 
     def test_env_overrides_and_invalid_values(self):
@@ -202,6 +225,7 @@ class ConfigTests(unittest.TestCase):
             "NEWS_TICKER_MIN_SECONDS": "3",
             "NEWS_TICKER_MAX_SECONDS": "20",
             "NEWS_TICKER_COLLAPSE_THRESHOLD": "2",
+            "NEWS_TICKER_HISTORY": "25",
             "NEWS_TICKER_HEIGHT": "30",
             "NEWS_TICKER_POLL_INTERVAL": "0.5",
             "NEWS_TICKER_WPM_BOGUS": "x",
@@ -212,6 +236,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(cfg.min_seconds, 3.0)
         self.assertEqual(cfg.max_seconds, 20.0)
         self.assertEqual(cfg.collapse_threshold, 2)
+        self.assertEqual(cfg.history_size, 25)
         self.assertEqual(cfg.height, 30)
         self.assertEqual(cfg.poll_interval, 0.5)
         self.assertEqual(cfg.db_path, Path("~/tmp/cache.db").expanduser())
@@ -232,6 +257,7 @@ class ConfigTests(unittest.TestCase):
                 "NEWS_TICKER_WPM": "fast",
                 "NEWS_TICKER_HEIGHT": "3",
                 "NEWS_TICKER_POLL_INTERVAL": "0",
+                "NEWS_TICKER_HISTORY": "0",
             },
             clear=False,
         ):
@@ -239,6 +265,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(cfg.wpm, 200.0)
         self.assertEqual(cfg.height, 24)
         self.assertEqual(cfg.poll_interval, 1.0)
+        self.assertEqual(cfg.history_size, 100)
 
 
 class CacheReaderTests(unittest.TestCase):
@@ -381,6 +408,11 @@ class FakeI3:
         return self.active
 
 
+def queue_item(title, duration):
+    entry = ticker.BarEntry(title, duration)
+    return ticker.QueueItem(entry, (entry,))
+
+
 class TickerAppTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -404,7 +436,8 @@ class TickerAppTests(unittest.TestCase):
         insert_item(self.db, "New two")
         self.app._poll(100.0)
         self.assertEqual(self.app.cursor, 3)
-        self.assertEqual([e.title for e in self.app.queue], ["New one", "New two"])
+        self.assertEqual([q.entry.title for q in self.app.queue], ["New one", "New two"])
+        self.assertEqual(self.app.history, [])
 
     def test_poll_sets_cursor_even_when_batch_is_collapsed(self):
         self.app.start()
@@ -413,14 +446,16 @@ class TickerAppTests(unittest.TestCase):
         self.app._poll(100.0)
         self.assertEqual(self.app.cursor, 4)
         self.assertEqual(len(self.app.queue), 1)
-        self.assertTrue(self.app.queue[0].title.endswith("(+3)"))
+        self.assertTrue(self.app.queue[0].entry.title.endswith("(+3)"))
+        self.assertEqual(len(self.app.queue[0].history), 4)
 
     def test_advance_shows_then_hides_after_duration(self):
         self.app._active = True
-        self.app.queue.append(ticker.BarEntry("Title", 4.0))
+        self.app.queue.append(queue_item("Title", 4.0))
         self.app._advance(100.0)
         self.assertTrue(self.bar.visible)
         self.assertEqual(self.bar.entries[0].title, "Title")
+        self.assertEqual([e.title for e in self.app.history], ["Title"])
         self.app._advance(103.9)
         self.assertTrue(self.bar.visible)
         self.app._advance(104.1)
@@ -429,19 +464,20 @@ class TickerAppTests(unittest.TestCase):
 
     def test_advance_moves_to_next_queue_entry_without_hiding_between(self):
         self.app._active = True
-        self.app.queue.extend([ticker.BarEntry("First", 4.0), ticker.BarEntry("Second", 5.0)])
+        self.app.queue.extend([queue_item("First", 4.0), queue_item("Second", 5.0)])
         self.app._advance(100.0)
         self.app._advance(104.1)
         self.assertTrue(self.bar.visible)
         self.assertEqual([e.title for e in self.bar.entries], ["First", "Second"])
+        self.assertEqual([e.title for e in self.app.history], ["First", "Second"])
         self.app._advance(109.2)
         self.assertFalse(self.bar.visible)
 
     def test_news_app_closed_hides_and_drops_queue(self):
         self.app._active = True
-        self.app.queue.append(ticker.BarEntry("Title", 4.0))
+        self.app.queue.append(queue_item("Title", 4.0))
         self.app._advance(100.0)
-        self.app.queue.append(ticker.BarEntry("Queued", 4.0))
+        self.app.queue.append(queue_item("Queued", 4.0))
         self.app._active = False
         self.app._advance(101.0)
         self.assertFalse(self.bar.visible)
@@ -457,6 +493,160 @@ class TickerAppTests(unittest.TestCase):
         self.assertFalse(self.bar.visible)
         self.assertEqual(len(self.app.queue), 0)
         self.assertEqual(self.app.cursor, 1)
+
+    def test_history_is_capped_to_configured_size(self):
+        self.cfg = ticker.Config(db_path=self.db, history_size=3)
+        self.app = ticker.TickerApp(self.cfg, self.reader, self.i3, self.bar)
+        self.app._active = True
+        for i in range(5):
+            self.app.queue.append(queue_item(f"Title {i}", 1.0))
+        now = 100.0
+        for i in range(5):
+            self.app._advance(now)
+            now += 1.1
+        self.assertEqual([e.title for e in self.app.history], ["Title 2", "Title 3", "Title 4"])
+
+    def test_show_older_walks_history_from_newest_to_oldest(self):
+        self.app._active = True
+        self.app.queue.extend([queue_item("First", 4.0), queue_item("Second", 4.0), queue_item("Third", 4.0)])
+        self.app._advance(100.0)
+        self.app._advance(104.1)
+        self.app._advance(108.2)
+        self.app._advance(112.3)
+        self.assertFalse(self.bar.visible)
+        self.assertIsNone(self.app.history_pos)
+
+        # First press after idle re-displays the last (newest) item.
+        self.assertTrue(self.app.show_older(120.0))
+        self.assertEqual(self.bar.entries[-1].title, "Third")
+        self.assertEqual(self.app.history_pos, 2)
+        self.assertAlmostEqual(self.app.current_expiry, 124.0)
+
+        self.assertTrue(self.app.show_older(121.0))
+        self.assertEqual(self.bar.entries[-1].title, "Second")
+        self.assertEqual(self.app.history_pos, 1)
+        self.assertAlmostEqual(self.app.current_expiry, 125.0)
+
+        self.assertTrue(self.app.show_older(122.0))
+        self.assertEqual(self.bar.entries[-1].title, "First")
+        self.assertEqual(self.app.history_pos, 0)
+        self.assertAlmostEqual(self.app.current_expiry, 126.0)
+
+        # At the oldest entry: stay there, keep the current expiry.
+        self.assertFalse(self.app.show_older(123.0))
+        self.assertEqual(self.bar.entries[-1].title, "First")
+        self.assertAlmostEqual(self.app.current_expiry, 126.0)
+        self.app._advance(126.1)
+        self.assertFalse(self.bar.visible)
+        self.assertIsNone(self.app.history_pos)
+
+    def test_show_older_empty_history_does_nothing(self):
+        self.assertFalse(self.app.show_older(100.0))
+        self.assertFalse(self.bar.visible)
+
+    def test_history_includes_items_hidden_by_collapse(self):
+        self.app._active = True
+        self.app.start()
+        for i in range(4):
+            insert_item(self.db, f"Item {i}")
+        self.app._poll(100.0)
+        self.app._advance(100.0)
+        self.assertEqual(self.bar.entries[0].title, "Item 3 (+3)")
+        self.assertEqual([e.title for e in self.app.history], ["Item 0", "Item 1", "Item 2", "Item 3"])
+        self.assertTrue(self.app.show_older(101.0))
+        self.assertEqual(self.bar.entries[-1].title, "Item 3")
+        self.assertTrue(self.app.show_older(102.0))
+        self.assertEqual(self.bar.entries[-1].title, "Item 2")
+        self.assertTrue(self.app.show_older(103.0))
+        self.assertEqual(self.bar.entries[-1].title, "Item 1")
+        self.assertTrue(self.app.show_older(104.0))
+        self.assertEqual(self.bar.entries[-1].title, "Item 0")
+
+    def test_live_queue_resumes_after_history_entry_and_resets_cursor(self):
+        self.app._active = True
+        self.app.queue.extend([queue_item("Old", 4.0), queue_item("Live", 4.0)])
+        self.app._advance(100.0)  # Old shown, history [Old]
+        self.assertTrue(self.app.show_older(101.0))  # re-show Old until 105
+        self.assertEqual(self.app.history_pos, 0)
+        self.app._advance(105.1)
+        self.assertEqual(self.bar.entries[-1].title, "Live")
+        self.assertIsNone(self.app.history_pos)
+        self.assertEqual([e.title for e in self.app.history], ["Old", "Live"])
+
+    def test_history_lookup_survives_news_app_closing(self):
+        self.app._active = True
+        self.app.queue.append(queue_item("Shown", 4.0))
+        self.app._advance(100.0)
+        self.app.queue.append(queue_item("Pending", 4.0))
+        self.assertTrue(self.app.show_older(101.0))
+        self.app._active = False
+        self.app._advance(102.0)
+        self.assertTrue(self.bar.visible)
+        self.assertEqual(len(self.app.queue), 0)
+        self.app._advance(105.1)
+        self.assertFalse(self.bar.visible)
+        self.assertIsNone(self.app.history_pos)
+
+    def test_request_older_schedules_show_older_on_main_loop(self):
+        self.app._active = True
+        self.app.queue.append(queue_item("Only", 4.0))
+        self.app._advance(100.0)
+        with mock.patch.object(ticker.GLib, "idle_add") as idle_add:
+            self.assertTrue(self.app.request_older())
+        idle_add.assert_called_once()
+        callback = idle_add.call_args[0][0]
+        with mock.patch.object(self.app, "show_older") as show_older:
+            self.assertFalse(callback())
+        show_older.assert_called_once()
+
+
+class DaemonLookupTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.env = mock.patch.dict(os.environ, {"XDG_STATE_HOME": self.tmp.name})
+        self.env.start()
+        self.state = Path(self.tmp.name) / "news-ticker"
+        self.state.mkdir()
+
+    def tearDown(self):
+        self.env.stop()
+        self.tmp.cleanup()
+
+    def write_lock(self, text):
+        (self.state / "news-ticker.lock").write_text(text, encoding="utf-8")
+
+    def test_missing_lock_file_and_stale_pid(self):
+        self.assertIsNone(ticker.daemon_pid())
+        self.assertEqual(ticker.older_command(), 1)
+        self.write_lock("999999999\n")
+        self.assertIsNone(ticker.daemon_pid())
+        self.assertEqual(ticker.older_command(), 1)
+        self.write_lock("not-a-pid\n")
+        self.assertIsNone(ticker.daemon_pid())
+
+    def test_pid_whose_cmdline_is_not_news_ticker_is_rejected(self):
+        self.write_lock(f"{os.getpid()}\n")
+        with mock.patch.object(ticker, "_pid_alive", return_value=True), mock.patch.object(
+            Path, "read_bytes", return_value=b"python3\0unrelated-app\0"
+        ):
+            self.assertIsNone(ticker.daemon_pid())
+
+    def test_older_command_signals_running_daemon(self):
+        self.write_lock("12345\n")
+        with mock.patch.object(ticker, "_pid_alive", return_value=True), mock.patch.object(
+            Path, "read_bytes", return_value=b"python3\0/home/david/share/bin/i3/news-ticker\0"
+        ), mock.patch.object(ticker.os, "kill") as kill:
+            self.assertEqual(ticker.older_command(), 0)
+        kill.assert_called_once_with(12345, ticker.signal.SIGUSR1)
+
+    def test_failed_second_lock_does_not_truncate_pid_file(self):
+        first = ticker.acquire_instance_lock()
+        self.assertIsNotNone(first)
+        try:
+            self.assertIsNone(ticker.acquire_instance_lock())
+            self.assertEqual((self.state / "news-ticker.lock").read_text().strip(), str(os.getpid()))
+        finally:
+            first.close()
 
 
 if __name__ == "__main__":

@@ -42,8 +42,20 @@ use by the i3 configuration.
   sticky (`for_window [class="newsbar"] ...`), so it follows every workspace
   switch. It is unmapped when the queue is empty or the news app exits: no
   space is reserved and nothing is resized while hidden.
+- **Re-display past news (`--older`)**: `~/share/bin/i3/news-ticker --older`
+  signals the running daemon with `SIGUSR1`. Bound to `$capsLock+Shift+n`,
+  each press walks through the articles that were actually displayed, newest
+  to oldest: the first press re-displays the latest one, then each press
+  shows one older, with a fresh reading duration. At the oldest entry the bar
+  stays there until its time expires (no wrap-around). Items hidden by a
+  collapsed `(+N)` batch are included individually. The history is in memory
+  only (last `NEWS_TICKER_HISTORY` entries, default 100), is not persisted
+  across daemon restarts, and a history lookup keeps working even if the news
+  app window is closed. Pending live titles wait in the queue and resume
+  after the history entry expires; bar idle restarts the walk at the newest.
 - **Single instance**: a lock file (`~/.local/state/news-ticker/news-ticker.lock`)
-  prevents duplicate daemons after an i3 reload/restart.
+  prevents duplicate daemons after an i3 reload/restart, and stores the PID
+  used by `--older`.
 
 ## Requirements
 
@@ -67,6 +79,9 @@ no_focus [class="newsbar"]
 for_window [class="newsbar"] floating enable, border none, sticky enable
 
 exec --no-startup-id ~/share/bin/i3/news-ticker
+
+# re-display past news, one press per older headline
+bindsym $capsLock+Shift+n exec ~/share/bin/i3/news-ticker --older
 ```
 
 `floating_minimum_size 75 x 24` is required because i3 defaults to a 50 px
@@ -81,8 +96,14 @@ Reload with `i3-msg reload`. The window geometry is set by the daemon with
 ## Usage
 
 ```sh
-~/src/i3-news-ticker/news-ticker [--db PATH] [--debug] [--version]
+~/src/i3-news-ticker/news-ticker [--db PATH] [--debug] [--older] [--version]
 ```
+
+`--older` does not start a second daemon: it reads the PID from
+`~/.local/state/news-ticker/news-ticker.lock` and sends `SIGUSR1` to the
+running daemon, which then shows the next older history entry. It exits
+non-zero with `news-ticker: no running daemon` on stderr when no daemon is
+running.
 
 `--debug` logs at debug level to stderr (and the log file); without it
 informational messages go to `~/.local/state/news-ticker/news-ticker.log`
@@ -99,6 +120,7 @@ notification can be checked after the fact.
 | `NEWS_TICKER_MIN_SECONDS` | `4` | Minimum display time |
 | `NEWS_TICKER_MAX_SECONDS` | `12` | Maximum display time |
 | `NEWS_TICKER_COLLAPSE_THRESHOLD` | `3` | More new items than this in one poll are collapsed to newest + `(+N)` |
+| `NEWS_TICKER_HISTORY` | `100` | Number of displayed entries kept in memory for `--older` |
 | `NEWS_TICKER_HEIGHT` | `24` | Bar height in pixels |
 | `NEWS_TICKER_POLL_INTERVAL` | `1.0` | Cache poll interval in seconds |
 | `NEWS_TICKER_DEBUG` | unset | Same as `--debug` when non-empty/non-zero |
@@ -116,7 +138,9 @@ python3 -m unittest discover -s tests -v
 The suite covers reading-time computation, title cleanup, batch collapse,
 environment configuration, the read-only SQLite reader (including missing DB
 and fingerprint changes), i3 tree/output parsing and placement command,
-queue/expiry transitions, and clearing when the news app is not running.
+queue/expiry transitions, clearing when the news app is not running, history
+retention/stepping, collapsed-batch expansion and `--older` daemon lookup and
+signalling.
 
 For a manual GUI smoke test, use a copy of the cache in `/tmp` and insert rows
 there; never write to the real newsboat cache:
@@ -143,8 +167,7 @@ Since plain `exec` lines are not restarted by `i3-msg reload`, restart the
 daemon manually after redeploying. The source and tests remain in
 `~/src/i3-news-ticker/`.
 
-See [ROADMAP.md](ROADMAP.md) for the planned next release (re-displaying past
-news via a shortcut).
+See [ROADMAP.md](ROADMAP.md) for release history.
 
 ## Limitations
 
@@ -153,4 +176,5 @@ news via a shortcut).
 - While a title is shown, the 24 px bar overlays the bottom 24 px of whatever
   is on screen; it covers, but does not resize, the underlying window.
 - Detection relies on the news app's i3 window class being `news`.
-- No click action or history; the bar only displays titles as they are pulled.
+- No click action. History is kept in memory only (no persistence across
+  daemon restarts) and capped at `NEWS_TICKER_HISTORY` entries.
