@@ -1,0 +1,606 @@
+#!/usr/bin/env python3
+"""i3-news-ticker: transient one-line bar for newly pulled newsboat articles.
+
+The daemon watches newsboat's SQLite cache. When a reload has inserted new
+articles and the news app (i3 window class "news") is running, it shows their
+titles one at a time on a borderless, full-width, one-line window at the bottom
+of the screen, for a duration derived from the title length. The window is made
+sticky by i3, so it is visible on every workspace, and is unmapped as soon as
+the queue is empty or the news app is closed.
+
+The script is intentionally self-contained so it can be copied as a single
+file to ~/share/bin/i3/news-ticker once validated.
+"""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import html
+import json
+import logging
+import logging.handlers
+import os
+import re
+import signal
+import sqlite3
+import subprocess
+import sys
+import time
+from collections import deque
+from contextlib import closing
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Sequence
+from urllib.parse import quote
+
+import gi
+
+gi.require_version("Gdk", "3.0")
+gi.require_version("Gtk", "3.0")
+gi.require_version("Pango", "1.0")
+from gi.repository import Gdk, GLib, GLibUnix, Gtk, Pango  # noqa: E402
+
+BAR_CLASS = "newsbar"
+NEWS_WINDOW_CLASS = "news"
+VERSION = "0.1.0"
+
+DEFAULT_DB = Path.home() / ".local" / "share" / "newsboat" / "cache.db"
+
+# Colours follow the Solarized scheme used by the top i3bar.
+BAR_CSS = b"""
+window#newsbar {
+    background-color: #002b36;
+    border-top: 1px solid #586e75;
+}
+window#newsbar label {
+    color: #93a1a1;
+    font-family: "Meslo LG S DZ", "DejaVu Sans Mono", monospace;
+    font-size: 10pt;
+    font-weight: bold;
+    padding: 0 12px;
+}
+"""
+
+logger = logging.getLogger("news-ticker")
+
+
+# ---------------------------------------------------------------------------
+# Configuration
+
+
+def _state_dir() -> Path:
+    base = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
+    return Path(base) / "news-ticker"
+
+
+def _env_number(name: str, default, cast, minimum=None):
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        value = cast(raw)
+    except ValueError:
+        logger.warning("ignoring invalid %s=%r", name, raw)
+        return default
+    if minimum is not None and value < minimum:
+        logger.warning("ignoring out-of-range %s=%r", name, raw)
+        return default
+    return value
+
+
+@dataclass(frozen=True)
+class Config:
+    db_path: Path = DEFAULT_DB
+    wpm: float = 200.0
+    base_seconds: float = 1.5
+    min_seconds: float = 4.0
+    max_seconds: float = 12.0
+    collapse_threshold: int = 3
+    height: int = 24
+    poll_interval: float = 1.0
+    debug: bool = False
+
+    @classmethod
+    def from_env(cls, db_path: Path | None = None, debug: bool = False) -> "Config":
+        cfg = cls(
+            db_path=Path(db_path).expanduser() if db_path else DEFAULT_DB.expanduser(),
+            wpm=_env_number("NEWS_TICKER_WPM", cls.wpm, float, minimum=1.0),
+            base_seconds=_env_number("NEWS_TICKER_BASE_SECONDS", cls.base_seconds, float, minimum=0.0),
+            min_seconds=_env_number("NEWS_TICKER_MIN_SECONDS", cls.min_seconds, float, minimum=0.1),
+            max_seconds=_env_number("NEWS_TICKER_MAX_SECONDS", cls.max_seconds, float, minimum=0.1),
+            collapse_threshold=_env_number(
+                "NEWS_TICKER_COLLAPSE_THRESHOLD", cls.collapse_threshold, int, minimum=1
+            ),
+            height=_env_number("NEWS_TICKER_HEIGHT", cls.height, int, minimum=8),
+            poll_interval=_env_number("NEWS_TICKER_POLL_INTERVAL", cls.poll_interval, float, minimum=0.1),
+            debug=bool(debug or os.environ.get("NEWS_TICKER_DEBUG", "") not in ("", "0")),
+        )
+        if cfg.max_seconds < cfg.min_seconds:
+            cfg = Config(**{**cfg.__dict__, "max_seconds": cfg.min_seconds})
+        return cfg
+
+
+# ---------------------------------------------------------------------------
+# Pure text / timing logic (unit tested)
+
+
+@dataclass(frozen=True)
+class NewsItem:
+    id: int
+    title: str
+    source: str = ""
+
+
+@dataclass(frozen=True)
+class BarEntry:
+    title: str
+    duration: float
+
+
+def clean_text(raw: str) -> str:
+    """Decode entities and flatten arbitrary text to a single line."""
+    text = html.unescape(raw or "")
+    return " ".join(text.split())
+
+
+def clean_title(raw: str) -> str:
+    """Turn a newsboat title into a single line of plain text."""
+    return clean_text(raw) or "(untitled)"
+
+
+SOURCE_MAX_WORDS = 3
+SOURCE_STOPWORDS = {
+    "de", "du", "des", "la", "le", "les", "et", "en", "à", "au", "aux",
+    "dans", "pour", "sur", "par", "avec", "sans", "the", "of", "and", "for",
+    "a", "an", "in", "on", "to",
+}
+
+
+def shorten_source(raw: str) -> str:
+    """Keep the feed name to its leading two or three significant words.
+
+    Takes the part before punctuation separators (comma, pipe, colon, dashes)
+    and truncates to at most SOURCE_MAX_WORDS words, dropping trailing
+    connector words such as "de" or "et".
+    """
+    text = clean_text(raw)
+    if not text:
+        return ""
+    text = re.split(r"\s*[|:–—]\s*|\s+-\s+|,", text, maxsplit=1)[0]
+    words = text.split()
+    if len(words) > SOURCE_MAX_WORDS:
+        words = words[:SOURCE_MAX_WORDS]
+        while len(words) > 1 and words[-1].casefold().strip(".,;:!?") in SOURCE_STOPWORDS:
+            words.pop()
+    return " ".join(words).strip(" ,;:-–—|:")
+
+
+def format_display(source: str, title: str) -> str:
+    """Prefix the headline with its feed source, when the source is known."""
+    source = shorten_source(source)
+    return f"{source} — {title}" if source else title
+
+
+def reading_seconds(title: str, cfg: Config) -> float:
+    """Reading time for a headline: base time plus words at cfg.wpm."""
+    words = len(title.split())
+    seconds = cfg.base_seconds + (words * 60.0 / cfg.wpm if cfg.wpm > 0 else 0.0)
+    return max(cfg.min_seconds, min(cfg.max_seconds, seconds))
+
+
+def plan_display(items: Sequence[NewsItem], cfg: Config) -> list[BarEntry]:
+    """Convert a batch of new items into the entries to show on the bar.
+
+    Batches larger than collapse_threshold are collapsed into the newest title
+    with a "(+N)" suffix so a big startup refresh cannot monopolise the bottom
+    of the screen for minutes.
+    """
+    if not items:
+        return []
+    entries = [
+        (format_display(item.source, clean_title(item.title)), clean_title(item.title))
+        for item in items
+    ]
+    if len(entries) > cfg.collapse_threshold:
+        newest_display, newest_title = entries[-1]
+        return [
+            BarEntry(
+                f"{newest_display} (+{len(entries) - 1})",
+                reading_seconds(newest_title, cfg),
+            )
+        ]
+    return [BarEntry(display, reading_seconds(title, cfg)) for display, title in entries]
+
+
+# ---------------------------------------------------------------------------
+# Newsboat cache reader
+
+
+class CacheReader:
+    def __init__(self, db_path: Path):
+        self.db_path = Path(db_path)
+
+    def _connect(self) -> sqlite3.Connection:
+        uri = f"file:{quote(str(self.db_path))}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=0.25)
+        conn.execute("PRAGMA busy_timeout = 250")
+        return conn
+
+    def max_id(self) -> int:
+        with closing(self._connect()) as conn:
+            row = conn.execute("SELECT COALESCE(MAX(id), 0) FROM rss_item").fetchone()
+        return int(row[0])
+
+    def fetch_after(self, cursor: int) -> list[NewsItem]:
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT i.id, i.title, COALESCE(f.title, '') "
+                "FROM rss_item i LEFT JOIN rss_feed f ON f.rssurl = i.feedurl "
+                "WHERE i.id > ? AND i.deleted = 0 ORDER BY i.id ASC",
+                (cursor,),
+            ).fetchall()
+        return [NewsItem(int(row[0]), row[1] or "", row[2] or "") for row in rows]
+
+
+def db_fingerprint(path: Path) -> tuple[int, int] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size)
+
+
+# ---------------------------------------------------------------------------
+# i3 integration
+
+
+@dataclass(frozen=True)
+class Geometry:
+    x: int
+    y: int
+    width: int
+    height: int
+
+
+def tree_has_class(node: dict, wanted: str) -> bool:
+    stack = [node]
+    while stack:
+        current = stack.pop()
+        props = current.get("window_properties") or {}
+        if props.get("class") == wanted:
+            return True
+        stack.extend(current.get("nodes") or [])
+        stack.extend(current.get("floating_nodes") or [])
+    return False
+
+
+class I3:
+    def _msg(self, *args: str, timeout: float = 1.0) -> str | None:
+        try:
+            result = subprocess.run(
+                ["i3-msg", *args],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            logger.debug("i3-msg %s failed: %s", " ".join(args), exc)
+            return None
+        if result.returncode != 0:
+            logger.debug(
+                "i3-msg %s exited %s: %s",
+                " ".join(args),
+                result.returncode,
+                (result.stderr or result.stdout).strip(),
+            )
+            return None
+        return result.stdout
+
+    def news_app_running(self) -> bool | None:
+        output = self._msg("-t", "get_tree")
+        if output is None:
+            return None
+        try:
+            tree = json.loads(output)
+        except (TypeError, ValueError) as exc:
+            logger.debug("cannot parse i3 tree: %s", exc)
+            return None
+        return tree_has_class(tree, NEWS_WINDOW_CLASS)
+
+    def bar_geometry(self, bar_height: int) -> Geometry | None:
+        output = self._msg("-t", "get_outputs")
+        if output is None:
+            return None
+        try:
+            outputs = json.loads(output)
+        except (TypeError, ValueError) as exc:
+            logger.debug("cannot parse i3 outputs: %s", exc)
+            return None
+        if not isinstance(outputs, list):
+            return None
+        active = [
+            out
+            for out in outputs
+            if out.get("active") and int((out.get("rect") or {}).get("width", 0)) > 0
+        ]
+        if not active:
+            return None
+        chosen = next((out for out in active if out.get("primary")), active[0])
+        rect = chosen.get("rect") or {}
+        return Geometry(
+            x=int(rect.get("x", 0)),
+            y=int(rect.get("y", 0)) + int(rect.get("height", 0)) - bar_height,
+            width=int(rect.get("width", 0)),
+            height=bar_height,
+        )
+
+    def place_bar(self, geom: Geometry) -> None:
+        command = (
+            f'[class="{BAR_CLASS}"] '
+            f"move absolute position {geom.x} px {geom.y} px, "
+            f"resize set {geom.width} px {geom.height} px"
+        )
+        output = self._msg(command)
+        if output is None:
+            return
+        try:
+            replies = json.loads(output)
+        except (TypeError, ValueError):
+            return
+        if isinstance(replies, list):
+            for reply in replies:
+                if not reply.get("success", False):
+                    logger.warning("i3 rejected placement command: %s", reply.get("error"))
+
+
+# ---------------------------------------------------------------------------
+# GTK bar
+
+
+class NewsBar:
+    def __init__(self, cfg: Config, i3: I3):
+        self.cfg = cfg
+        self.i3 = i3
+        self.visible = False
+
+        GLib.set_prgname(BAR_CLASS)
+        Gdk.set_program_class(BAR_CLASS)
+        self.window = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)
+        self.window.set_name(BAR_CLASS)
+        self.window.set_title(BAR_CLASS)
+        self.window.set_decorated(False)
+        self.window.set_skip_taskbar_hint(True)
+        self.window.set_skip_pager_hint(True)
+        self.window.set_accept_focus(False)
+        self.window.set_focus_on_map(False)
+        self.window.set_keep_above(True)
+
+        self.label = Gtk.Label()
+        self.label.set_use_markup(True)
+        self.label.set_ellipsize(Pango.EllipsizeMode.END)
+        self.label.set_single_line_mode(True)
+        self.label.set_line_wrap(False)
+        self.label.set_xalign(0.0)
+        self.label.set_halign(Gtk.Align.FILL)
+        self.label.set_valign(Gtk.Align.CENTER)
+
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        box.pack_start(self.label, True, True, 0)
+        self.window.add(box)
+
+        provider = Gtk.CssProvider()
+        provider.load_from_data(BAR_CSS)
+        screen = Gdk.Screen.get_default()
+        if screen is not None:
+            Gtk.StyleContext.add_provider_for_screen(
+                screen, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+            )
+
+    def _place(self) -> bool:
+        if self.visible:
+            geom = self.i3.bar_geometry(self.cfg.height)
+            if geom is not None:
+                self.i3.place_bar(geom)
+        return False
+
+    def show_entry(self, entry: BarEntry) -> None:
+        self.label.set_markup(GLib.markup_escape_text(entry.title))
+        if self.visible:
+            return
+        geom = self.i3.bar_geometry(self.cfg.height)
+        if geom is not None:
+            self.window.resize(geom.width, geom.height)
+            self.window.move(geom.x, geom.y)
+        self.window.show_all()
+        self.visible = True
+        # i3 handles the window asynchronously; place it again once mapped.
+        GLib.timeout_add(30, self._place)
+        GLib.timeout_add(120, self._place)
+
+    def hide(self) -> None:
+        if self.visible:
+            self.window.hide()
+            self.visible = False
+
+
+# ---------------------------------------------------------------------------
+# Application loop
+
+
+class TickerApp:
+    TICK_MS = 200
+
+    def __init__(self, cfg: Config, reader: CacheReader, i3: I3, bar: NewsBar):
+        self.cfg = cfg
+        self.reader = reader
+        self.i3 = i3
+        self.bar = bar
+        self.queue: deque[BarEntry] = deque()
+        self.cursor: int | None = None
+        self.current_expiry: float | None = None
+        self._last_fingerprint: tuple[int, int] | None = None
+        self._last_poll = 0.0
+        self._active: bool | None = None
+
+    def start(self) -> None:
+        self._ensure_cursor()
+        self._last_poll = time.monotonic() - self.cfg.poll_interval
+        GLib.timeout_add(self.TICK_MS, self._tick)
+
+    def _ensure_cursor(self) -> bool:
+        if self.cursor is not None:
+            return True
+        try:
+            self.cursor = self.reader.max_id()
+        except (sqlite3.Error, OSError) as exc:
+            logger.debug("cannot read cursor from %s: %s", self.cfg.db_path, exc)
+            return False
+        self._last_fingerprint = db_fingerprint(self.cfg.db_path)
+        logger.info("watching %s at cursor %d", self.cfg.db_path, self.cursor)
+        return True
+
+    def _poll(self, now: float) -> None:
+        if not self._ensure_cursor():
+            return
+        fingerprint = db_fingerprint(self.cfg.db_path)
+        if fingerprint is None or fingerprint == self._last_fingerprint:
+            return
+        try:
+            items = self.reader.fetch_after(self.cursor)
+        except sqlite3.Error as exc:
+            logger.debug("cache busy (%s); will retry", exc)
+            return
+        self._last_fingerprint = fingerprint
+        if not items:
+            return
+        self.cursor = items[-1].id
+        entries = plan_display(items, self.cfg)
+        logger.info("pulled %d new item(s), queued %d bar entr%s", len(items), len(entries), "y" if len(entries) == 1 else "ies")
+        self.queue.extend(entries)
+
+    def _refresh_active(self) -> None:
+        active = self.i3.news_app_running()
+        if active is None:
+            return
+        if active != self._active:
+            logger.info("news app %s", "running" if active else "not running")
+        self._active = active
+
+    def _advance(self, now: float) -> None:
+        if self._active is None:
+            return
+        if not self._active:
+            if self.queue or self.current_expiry is not None or self.bar.visible:
+                pending = len(self.queue) + (1 if self.current_expiry is not None else 0)
+                self.queue.clear()
+                self.current_expiry = None
+                self.bar.hide()
+                logger.info("news app not running; dropped %d pending title(s)", pending)
+            return
+        if self.current_expiry is not None and now >= self.current_expiry:
+            self.current_expiry = None
+        if self.current_expiry is None:
+            if self.queue:
+                entry = self.queue.popleft()
+                self.bar.show_entry(entry)
+                self.current_expiry = now + entry.duration
+                preview = entry.title if len(entry.title) <= 120 else entry.title[:117] + "..."
+                logger.info("showing %r for %.1fs", preview, entry.duration)
+            elif self.bar.visible:
+                self.bar.hide()
+                logger.info("bar hidden (queue empty)")
+
+    def _tick(self) -> bool:
+        now = time.monotonic()
+        if now - self._last_poll >= self.cfg.poll_interval:
+            self._last_poll = now
+            self._refresh_active()
+            self._poll(now)
+        self._advance(now)
+        return True
+
+    def quit(self) -> bool:
+        self.queue.clear()
+        self.current_expiry = None
+        self.bar.hide()
+        Gtk.main_quit()
+        return False
+
+
+# ---------------------------------------------------------------------------
+# Startup helpers
+
+
+def setup_logging(debug: bool) -> None:
+    handlers: list[logging.Handler] = []
+    try:
+        log_dir = _state_dir()
+        log_dir.mkdir(parents=True, exist_ok=True)
+        handlers.append(
+            logging.handlers.RotatingFileHandler(
+                log_dir / "news-ticker.log", maxBytes=200_000, backupCount=1, encoding="utf-8"
+            )
+        )
+    except OSError:
+        pass
+    if debug or not handlers:
+        handlers.append(logging.StreamHandler())
+    logging.basicConfig(
+        level=logging.DEBUG if debug else logging.INFO,
+        format="%(asctime)s %(levelname)s %(message)s",
+        handlers=handlers,
+    )
+
+
+def acquire_instance_lock():
+    lock_dir = _state_dir()
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    lock_file = open(lock_dir / "news-ticker.lock", "w", encoding="utf-8")
+    try:
+        fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        lock_file.close()
+        return None
+    lock_file.write(f"{os.getpid()}\n")
+    lock_file.flush()
+    return lock_file
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="news-ticker",
+        description="Show newly pulled newsboat headlines on a transient i3 bottom bar.",
+    )
+    parser.add_argument("--db", type=Path, help="path to newsboat cache.db (default: %(default)s)")
+    parser.add_argument("--debug", action="store_true", help="log to stderr and at debug level")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    cfg = Config.from_env(db_path=args.db, debug=args.debug)
+    setup_logging(cfg.debug)
+
+    lock = acquire_instance_lock()  # noqa: F841 - held open for the process lifetime
+    if lock is None:
+        logger.info("another news-ticker instance is already running; exiting")
+        return 0
+
+    logger.info("starting (pid %d, db %s)", os.getpid(), cfg.db_path)
+    Gtk.init(None)
+    i3 = I3()
+    bar = NewsBar(cfg, i3)
+    app = TickerApp(cfg, CacheReader(cfg.db_path), i3, bar)
+    GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, app.quit)
+    GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, app.quit)
+    app.start()
+    Gtk.main()
+    logger.info("stopped")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
