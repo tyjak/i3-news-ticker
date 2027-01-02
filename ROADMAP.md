@@ -1,5 +1,29 @@
 # Roadmap
 
+## 0.3.0 — configuration file and text alignment (implemented)
+
+- **Configuration file**: optional TOML at
+  `${XDG_CONFIG_HOME:-~/.config}/news-ticker/config.toml`, selected by
+  `--config`, `NEWS_TICKER_CONFIG`, or the XDG default. An annotated example
+  with all defaults lives in `config.example.toml`.
+- **Settings**: database path, target output, polling, history and collapse
+  threshold, reading timing, source display, colours, border, font, padding,
+  bar height and text alignment.
+- **Precedence**: built-in defaults, then the config file, then the existing
+  `NEWS_TICKER_*` overrides, then `--db`/`--debug`.
+- **Validation**: invalid files, unknown keys, wrong types, colours or ranges
+  are logged as warnings and fall back to the next lower layer.
+- **Text alignment**: `appearance.text_align` accepts `left` (default),
+  `center` or `right`.
+
+### Implementation checklist
+
+- [x] Layered TOML loader with per-setting validation and collected warnings.
+- [x] Generate GTK CSS from validated colours and safely escaped font families.
+- [x] Configurable output selection with fallback to the primary output.
+- [x] Text alignment through the label's `xalign`.
+- [x] `config.example.toml`, README configuration reference and tests.
+
 ## 0.2.0 — re-display past news via a shortcut (implemented)
 
 Goal: pressing a shortcut shows the last news that was displayed; each further

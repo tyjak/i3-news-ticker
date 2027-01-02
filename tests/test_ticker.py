@@ -10,6 +10,7 @@ import os
 import sqlite3
 import sys
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -204,53 +205,299 @@ class ConfigTests(unittest.TestCase):
         "NEWS_TICKER_HEIGHT",
         "NEWS_TICKER_POLL_INTERVAL",
         "NEWS_TICKER_DEBUG",
+        "NEWS_TICKER_CONFIG",
     ]
 
-    def test_defaults(self):
-        with mock.patch.dict(os.environ, {}, clear=False):
-            for key in self.ENV_KEYS:
-                os.environ.pop(key, None)
-            cfg = ticker.Config.from_env()
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.config_dir = Path(self.tmp.name) / "news-ticker"
+        self.config_file = self.config_dir / "config.toml"
+        env_patch = mock.patch.dict(
+            os.environ, {"XDG_CONFIG_HOME": self.tmp.name}, clear=False
+        )
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        for key in self.ENV_KEYS:
+            os.environ.pop(key, None)
+
+    def write_config(self, text: str, path: Path | None = None) -> Path:
+        target = path or self.config_file
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(textwrap.dedent(text).lstrip(), encoding="utf-8")
+        return target
+
+    def test_defaults_without_config_file(self):
+        cfg, warnings = ticker.load_config()
+        self.assertEqual(warnings, [])
         self.assertEqual(cfg.db_path, ticker.DEFAULT_DB)
+        self.assertEqual(cfg.output, "primary")
         self.assertEqual(cfg.wpm, 200.0)
         self.assertEqual(cfg.min_seconds, 4.0)
         self.assertEqual(cfg.max_seconds, 12.0)
         self.assertEqual(cfg.collapse_threshold, 3)
         self.assertEqual(cfg.history_size, 100)
         self.assertEqual(cfg.height, 24)
+        self.assertEqual(cfg.poll_interval, 1.0)
+        self.assertTrue(cfg.show_source)
+        self.assertEqual(cfg.source_max_words, 3)
+        self.assertEqual(cfg.separator, " — ")
+        self.assertEqual(cfg.background_color, "#002b36")
+        self.assertEqual(cfg.text_color, "#93a1a1")
+        self.assertEqual(cfg.text_align, "left")
+        self.assertEqual(cfg.border_color, "#586e75")
+        self.assertEqual(cfg.border_width, 1)
+        self.assertEqual(
+            cfg.font_family, ("Meslo LG S DZ", "DejaVu Sans Mono", "monospace")
+        )
+        self.assertEqual(cfg.font_size, 10.0)
+        self.assertEqual(cfg.font_weight, "bold")
+        self.assertEqual(cfg.padding, 12)
 
-    def test_env_overrides_and_invalid_values(self):
+    def test_example_config_file_matches_defaults(self):
+        cfg, warnings = ticker.load_config(
+            config_path=ROOT / "config.example.toml"
+        )
+        self.assertEqual(warnings, [])
+        self.assertEqual(cfg, ticker.Config())
+
+    def test_loads_default_xdg_config_file(self):
+        self.write_config(
+            """
+            [appearance]
+            height = 30
+            background_color = "#AABBCC"
+            """
+        )
+        cfg, warnings = ticker.load_config()
+        self.assertEqual(warnings, [])
+        self.assertEqual(cfg.height, 30)
+        self.assertEqual(cfg.background_color, "#aabbcc")
+
+    def test_config_path_precedence_cli_over_env_over_xdg(self):
+        self.write_config("[appearance]\nheight = 30\n")
+        env_path = self.write_config(
+            "[appearance]\nheight = 31\n", Path(self.tmp.name) / "env.toml"
+        )
+        cli_path = self.write_config(
+            "[appearance]\nheight = 32\n", Path(self.tmp.name) / "cli.toml"
+        )
+        with mock.patch.dict(os.environ, {"NEWS_TICKER_CONFIG": str(env_path)}):
+            cfg, _ = ticker.load_config()
+            self.assertEqual(cfg.height, 31)
+            cfg, _ = ticker.load_config(config_path=cli_path)
+            self.assertEqual(cfg.height, 32)
+
+    def test_missing_explicit_config_warns_but_uses_defaults(self):
+        missing = Path(self.tmp.name) / "missing.toml"
+        cfg, warnings = ticker.load_config(config_path=missing)
+        self.assertEqual(cfg, ticker.Config())
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("config file not found", warnings[0])
+
+    def test_loads_every_setting_from_file(self):
+        self.write_config(
+            """
+            [general]
+            db_path = "data/cache.db"
+            output = "HDMI-1"
+            poll_interval = 0.5
+            history_size = 20
+            collapse_threshold = 2
+            debug = true
+
+            [timing]
+            wpm = 150.0
+            base_seconds = 1.0
+            min_seconds = 2.0
+            max_seconds = 30.0
+
+            [display]
+            show_source = false
+            source_max_words = 2
+            separator = " | "
+
+            [appearance]
+            height = 30
+            background_color = "#AABBCC"
+            text_color = "#123"
+            text_align = "center"
+            border_color = "#000000"
+            border_width = 0
+            font_family = ["Iosevka", "monospace"]
+            font_size = 11.5
+            font_weight = "normal"
+            padding = 8
+            """
+        )
+        cfg, warnings = ticker.load_config()
+        self.assertEqual(warnings, [])
+        self.assertEqual(cfg.db_path, self.config_dir / "data" / "cache.db")
+        self.assertEqual(cfg.output, "HDMI-1")
+        self.assertEqual(cfg.poll_interval, 0.5)
+        self.assertEqual(cfg.history_size, 20)
+        self.assertEqual(cfg.collapse_threshold, 2)
+        self.assertTrue(cfg.debug)
+        self.assertEqual(cfg.wpm, 150.0)
+        self.assertEqual(cfg.base_seconds, 1.0)
+        self.assertEqual(cfg.min_seconds, 2.0)
+        self.assertEqual(cfg.max_seconds, 30.0)
+        self.assertFalse(cfg.show_source)
+        self.assertEqual(cfg.source_max_words, 2)
+        self.assertEqual(cfg.separator, " | ")
+        self.assertEqual(cfg.height, 30)
+        self.assertEqual(cfg.background_color, "#aabbcc")
+        self.assertEqual(cfg.text_color, "#123")
+        self.assertEqual(cfg.text_align, "center")
+        self.assertEqual(cfg.border_color, "#000000")
+        self.assertEqual(cfg.border_width, 0)
+        self.assertEqual(cfg.font_family, ("Iosevka", "monospace"))
+        self.assertEqual(cfg.font_size, 11.5)
+        self.assertEqual(cfg.font_weight, "normal")
+        self.assertEqual(cfg.padding, 8)
+
+    def test_env_overrides_file_and_invalid_env_keeps_file_value(self):
+        self.write_config(
+            """
+            [general]
+            poll_interval = 0.7
+            history_size = 25
+            collapse_threshold = 2
+
+            [timing]
+            wpm = 150.0
+            min_seconds = 3.0
+            max_seconds = 20.0
+
+            [appearance]
+            height = 30
+            """
+        )
         env = {
-            "NEWS_TICKER_WPM": "150",
-            "NEWS_TICKER_MIN_SECONDS": "3",
-            "NEWS_TICKER_MAX_SECONDS": "20",
-            "NEWS_TICKER_COLLAPSE_THRESHOLD": "2",
-            "NEWS_TICKER_HISTORY": "25",
-            "NEWS_TICKER_HEIGHT": "30",
-            "NEWS_TICKER_POLL_INTERVAL": "0.5",
+            "NEWS_TICKER_WPM": "140",
+            "NEWS_TICKER_MIN_SECONDS": "5",
+            "NEWS_TICKER_MAX_SECONDS": "25",
+            "NEWS_TICKER_HISTORY": "40",
+            "NEWS_TICKER_HEIGHT": "3",
+            "NEWS_TICKER_POLL_INTERVAL": "0",
             "NEWS_TICKER_WPM_BOGUS": "x",
         }
         with mock.patch.dict(os.environ, env, clear=False):
-            cfg = ticker.Config.from_env(db_path=Path("~/tmp/cache.db"))
-        self.assertEqual(cfg.wpm, 150.0)
-        self.assertEqual(cfg.min_seconds, 3.0)
-        self.assertEqual(cfg.max_seconds, 20.0)
+            cfg, warnings = ticker.load_config(db_path=Path("~/tmp/cache.db"))
+        self.assertEqual(cfg.wpm, 140.0)
+        self.assertEqual(cfg.min_seconds, 5.0)
+        self.assertEqual(cfg.max_seconds, 25.0)
+        self.assertEqual(cfg.history_size, 40)
         self.assertEqual(cfg.collapse_threshold, 2)
-        self.assertEqual(cfg.history_size, 25)
         self.assertEqual(cfg.height, 30)
-        self.assertEqual(cfg.poll_interval, 0.5)
+        self.assertEqual(cfg.poll_interval, 0.7)
         self.assertEqual(cfg.db_path, Path("~/tmp/cache.db").expanduser())
+        self.assertEqual(len(warnings), 2)
+        self.assertTrue(any("NEWS_TICKER_HEIGHT" in w for w in warnings))
+        self.assertTrue(any("NEWS_TICKER_POLL_INTERVAL" in w for w in warnings))
 
-    def test_max_is_raised_to_min(self):
-        with mock.patch.dict(
-            os.environ,
-            {"NEWS_TICKER_MIN_SECONDS": "10", "NEWS_TICKER_MAX_SECONDS": "5"},
-            clear=False,
-        ):
-            cfg = ticker.Config.from_env()
+    def test_invalid_file_values_unknown_keys_and_sections_warn(self):
+        self.write_config(
+            """
+            top_level = "not a table"
+
+            [general]
+            poll_interval = "fast"
+            debug = "yes"
+            height = 30
+
+            [appearance]
+            height = 3
+            background_color = "red"
+            text_color = "#123456; background: url(x)"
+            text_align = "justify"
+            border_width = -1
+            font_family = []
+            font_size = true
+            font_weight = "heavy"
+            padding = 12.5
+
+            [display]
+            separator = 42
+
+            [unknown]
+            x = 1
+            """
+        )
+        cfg, warnings = ticker.load_config()
+        self.assertEqual(cfg.height, 24)
+        self.assertEqual(cfg.poll_interval, 1.0)
+        self.assertFalse(cfg.debug)
+        self.assertEqual(cfg.background_color, "#002b36")
+        self.assertEqual(cfg.text_color, "#93a1a1")
+        self.assertEqual(cfg.text_align, "left")
+        self.assertEqual(cfg.border_width, 1)
+        self.assertEqual(
+            cfg.font_family, ("Meslo LG S DZ", "DejaVu Sans Mono", "monospace")
+        )
+        self.assertEqual(cfg.font_size, 10.0)
+        self.assertEqual(cfg.font_weight, "bold")
+        self.assertEqual(cfg.padding, 12)
+        self.assertEqual(cfg.separator, " — ")
+        messages = "\n".join(warnings)
+        self.assertIn("top-level 'top_level' is not a table", messages)
+        self.assertIn("unknown section [unknown]", messages)
+        self.assertIn("setting belongs in [appearance]", messages)
+
+    def test_unknown_setting_warns(self):
+        self.write_config("[general]\nbogus = 1\n")
+        _, warnings = ticker.load_config()
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("unknown setting [general].bogus", warnings[0])
+
+    def test_invalid_toml_warns_and_uses_defaults(self):
+        self.write_config("this is = [not toml\n")
+        cfg, warnings = ticker.load_config()
+        self.assertEqual(cfg, ticker.Config())
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("unreadable config", warnings[0])
+
+    def test_debug_precedence(self):
+        self.write_config("[general]\ndebug = true\n")
+        cfg, _ = ticker.load_config()
+        self.assertTrue(cfg.debug)
+        with mock.patch.dict(os.environ, {"NEWS_TICKER_DEBUG": "0"}):
+            cfg, _ = ticker.load_config()
+            self.assertFalse(cfg.debug)
+            cfg, _ = ticker.load_config(debug=True)
+            self.assertTrue(cfg.debug)
+        with mock.patch.dict(os.environ, {"NEWS_TICKER_DEBUG": "yes"}):
+            cfg, _ = ticker.load_config()
+            self.assertTrue(cfg.debug)
+
+    def test_text_align_choices(self):
+        cases = [
+            ("left", "left", 0.0),
+            ("CENTER", "center", 0.5),
+            ("right", "right", 1.0),
+        ]
+        for raw, expected, xalign in cases:
+            with self.subTest(value=raw):
+                self.write_config(
+                    f'[appearance]\ntext_align = "{raw}"\n'
+                )
+                cfg, warnings = ticker.load_config()
+                self.assertEqual(warnings, [])
+                self.assertEqual(cfg.text_align, expected)
+                self.assertEqual(
+                    ticker.TEXT_ALIGN_XALIGN[cfg.text_align], xalign
+                )
+
+    def test_max_is_raised_to_min_with_warning(self):
+        self.write_config(
+            "[timing]\nmin_seconds = 10\nmax_seconds = 5\n"
+        )
+        cfg, warnings = ticker.load_config()
         self.assertEqual(cfg.max_seconds, 10.0)
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("max_seconds", warnings[0])
 
-    def test_invalid_values_fall_back_to_defaults(self):
+    def test_invalid_env_values_fall_back_to_defaults(self):
         with mock.patch.dict(
             os.environ,
             {
@@ -261,11 +508,62 @@ class ConfigTests(unittest.TestCase):
             },
             clear=False,
         ):
-            cfg = ticker.Config.from_env()
+            cfg, warnings = ticker.load_config()
         self.assertEqual(cfg.wpm, 200.0)
         self.assertEqual(cfg.height, 24)
         self.assertEqual(cfg.poll_interval, 1.0)
         self.assertEqual(cfg.history_size, 100)
+        self.assertEqual(len(warnings), 4)
+
+    def test_parse_args_accepts_config_path(self):
+        args = ticker.parse_args(["--config", "/tmp/news.toml", "--db", "/tmp/db"])
+        self.assertEqual(args.config, Path("/tmp/news.toml"))
+        self.assertEqual(args.db, Path("/tmp/db"))
+
+
+class CssTests(unittest.TestCase):
+    def test_default_css(self):
+        css = ticker.build_css(ticker.Config()).decode("utf-8")
+        self.assertIn("background-color: #002b36;", css)
+        self.assertIn("border-top: 1px solid #586e75;", css)
+        self.assertIn("color: #93a1a1;", css)
+        self.assertIn(
+            'font-family: "Meslo LG S DZ", "DejaVu Sans Mono", monospace;', css
+        )
+        self.assertIn("font-size: 10pt;", css)
+        self.assertIn("font-weight: bold;", css)
+        self.assertIn("padding: 0 12px;", css)
+
+    def test_custom_css_and_font_escaping(self):
+        cfg = ticker.Config(
+            background_color="#000000",
+            text_color="#ffffff",
+            border_width=0,
+            font_family=('Evil" Font\\X', "monospace"),
+            font_size=11.5,
+            font_weight="normal",
+            padding=8,
+        )
+        css = ticker.build_css(cfg).decode("utf-8")
+        self.assertIn("background-color: #000000;", css)
+        self.assertIn("color: #ffffff;", css)
+        self.assertIn("border-top: none;", css)
+        self.assertIn('font-family: "Evil\\" Font\\\\X", monospace;', css)
+        self.assertIn("font-size: 11.5pt;", css)
+        self.assertIn("font-weight: normal;", css)
+        self.assertIn("padding: 0 8px;", css)
+
+    def test_display_settings_control_source_prefix(self):
+        items = [ticker.NewsItem(1, "Headline", "Le Monde diplomatique")]
+        cfg = ticker.Config(show_source=False)
+        self.assertEqual(
+            [e.title for e in ticker.plan_display(items, cfg)], ["Headline"]
+        )
+        cfg = ticker.Config(separator=" | ", source_max_words=2)
+        self.assertEqual(
+            [e.title for e in ticker.plan_display(items, cfg)],
+            ["Le Monde | Headline"],
+        )
 
 
 class CacheReaderTests(unittest.TestCase):
@@ -361,6 +659,22 @@ class I3Tests(unittest.TestCase):
         i3 = ticker.I3()
         with mock.patch.object(i3, "_msg", return_value=None):
             self.assertIsNone(i3.bar_geometry(24))
+
+    def test_bar_geometry_selects_named_output_and_falls_back(self):
+        outputs = [
+            {"name": "eDP-1", "active": True, "primary": True, "rect": {"x": 0, "y": 0, "width": 1920, "height": 1200}},
+            {"name": "HDMI-1", "active": True, "primary": False, "rect": {"x": 1920, "y": 0, "width": 1280, "height": 800}},
+        ]
+        i3 = ticker.I3()
+        with mock.patch.object(i3, "_msg", return_value=json.dumps(outputs)):
+            self.assertEqual(
+                i3.bar_geometry(24, "HDMI-1"),
+                ticker.Geometry(1920, 776, 1280, 24),
+            )
+            self.assertEqual(
+                i3.bar_geometry(24, "DP-9"),
+                ticker.Geometry(0, 1176, 1920, 24),
+            )
 
     def test_news_app_running_parses_tree(self):
         i3 = ticker.I3()

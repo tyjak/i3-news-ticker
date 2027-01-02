@@ -1,0 +1,62 @@
+# i3-news-ticker configuration.
+#
+# Copy to:
+#   ${XDG_CONFIG_HOME:-~/.config}/news-ticker/config.toml
+#
+# Every setting below shows its built-in default. Existing NEWS_TICKER_*
+# environment variables named in the README override the values for timing,
+# polling, queue/history sizing and bar height. Restart the daemon after
+# editing this file.
+
+[general]
+# Path to newsboat's SQLite cache. "~" is expanded; relative paths are
+# resolved against the directory containing this file.
+db_path = "~/.local/share/newsboat/cache.db"
+# "primary", or an i3 output name such as "eDP-1". Falls back to the primary
+# active output when the named output is unavailable.
+output = "primary"
+# Seconds between checks of the cache file.
+poll_interval = 1.0
+# Number of displayed entries kept in memory for --older.
+history_size = 100
+# More new items than this in one poll collapse into newest title + "(+N)".
+collapse_threshold = 3
+# Log at debug level to stderr as well as the log file.
+debug = false
+
+[timing]
+# Reading speed in words per minute.
+wpm = 200.0
+# Display time is clamp(base_seconds + words * 60 / wpm, min, max).
+base_seconds = 1.5
+min_seconds = 4.0
+max_seconds = 12.0
+
+[display]
+# Prefix each headline with its shortened feed source.
+show_source = true
+# Maximum number of significant words kept in the source name.
+source_max_words = 3
+# Literal text between source and title.
+separator = " — "
+
+[appearance]
+# Bar height in pixels. If raised above 24, also raise i3's
+# floating_minimum_size in ~/.config/i3/config.
+height = 24
+# Colours accept #rgb or #rrggbb.
+background_color = "#002b36"
+text_color = "#93a1a1"
+# "left", "center" or "right".
+text_align = "left"
+border_color = "#586e75"
+# Top border width in pixels; 0 removes the border.
+border_width = 1
+# CSS font family fallback list.
+font_family = ["Meslo LG S DZ", "DejaVu Sans Mono", "monospace"]
+# Font size in points.
+font_size = 10
+# "normal" or "bold".
+font_weight = "bold"
+# Horizontal label padding in pixels.
+padding = 12
